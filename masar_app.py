@@ -768,7 +768,7 @@ async def _masar_api(request):
     query = request.url.query
     target = "https://masar.altaim680.chatgpt.site/api/" + quote(path, safe="/-._~")
     if query: target += "?" + query
-    headers = {k: request.headers[k] for k in ("cookie", "content-type", "accept") if k in request.headers}
+    headers = {**{k: request.headers[k] for k in ("cookie", "content-type", "accept") if k in request.headers}, **({"authorization": "Bearer " + os.environ.get("MASAR_SIWC_BYPASS_TOKEN", "").strip()} if os.environ.get("MASAR_SIWC_BYPASS_TOKEN", "").strip() else {})}
     body = await request.body()
     def _send():
         req = urllib.request.Request(target, data=body if request.method not in ("GET", "HEAD") else None, headers=headers, method=request.method)
