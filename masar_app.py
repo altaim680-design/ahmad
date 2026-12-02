@@ -276,7 +276,7 @@ app.add_middleware(SessionMiddleware,secret_key=SECRET_KEY,same_site="lax",https
 @app.middleware("http")
 async def persist_mutations(request,call_next):
     response=await call_next(request)
-    if REMOTE_STATE_ENABLED and request.method in ("POST","PUT","PATCH","DELETE") and response.status_code<400:
+    if REMOTE_STATE_ENABLED and not request.url.path.startswith("/api/") and request.method in ("POST","PUT","PATCH","DELETE") and response.status_code<400:
         try:
             sync_to_supabase()
         except Exception as exc:
@@ -748,3 +748,48 @@ async def upload_photo(req:Request,ident:int):
 def health():
     with session() as db:db.scalar(select(func.count()).select_from(User))
     return {"status":"ok","database":"supabase_persistent" if REMOTE_STATE_ENABLED else ("preview_ephemeral" if DB_IS_PREVIEW else "external")}
+
+# Load and serve the current Masar UI bundle on Render.
+import zipfile as _zipfile, asyncio as _asyncio
+from pathlib import Path as _Path
+from starlette.routing import Route as _Route, Mount as _Mount
+MASAR_UI = _Path(__file__).resolve().parent / "masar_ui"
+_ui_zip = _Path(__file__).resolve().parent / "masar_ui_bundle.zip"
+if not MASAR_UI.exists() and _ui_zip.exists():
+    with _zipfile.ZipFile(_ui_zip) as _archive:
+        _archive.extractall(_Path(__file__).resolve().parent)
+
+async def _masar_home(request):
+    from starlette.responses import FileResponse as _FileResponse
+    return _FileResponse(MASAR_UI / "index.html")
+
+async def _masar_api(request):
+    path = request.path_params.get("path", "")
+    query = request.url.query
+    target = "https://masar.altaim680.chatgpt.site/api/" + quote(path, safe="/-._~")
+    if query: target += "?" + query
+    headers = {k: request.headers[k] for k in ("cookie", "content-type", "accept") if k in request.headers}
+    body = await request.body()
+    def _send():
+        req = urllib.request.Request(target, data=body if request.method not in ("GET", "HEAD") else None, headers=headers, method=request.method)
+        try: return urllib.request.urlopen(req, timeout=30)
+        except urllib.error.HTTPError as exc: return exc
+    try:
+        upstream = await _asyncio.to_thread(_send)
+        payload = upstream.read()
+        response_headers = {k: upstream.headers[k] for k in ("content-type", "cache-control", "content-disposition") if k in upstream.headers}
+        cookie = upstream.headers.get("set-cookie")
+        if cookie:
+            response_headers["set-cookie"] = re.sub(r";\s*domain=[^;]+", "", cookie, flags=re.I)
+        return Response(payload, status_code=getattr(upstream, "status", 502), headers=response_headers)
+    except Exception as exc:
+        print("Masar API upstream unavailable:", type(exc).__name__)
+        return Response('{"error":"تعذر الاتصال بخادم المنصة"}', status_code=502, media_type="application/json")
+
+# Put the UI and proxy routes ahead of the legacy pages.
+app.router.routes.insert(0, _Route("/api/{path:path}", _masar_api, methods=["GET", "POST", "PUT", "PATCH", "DELETE"]))
+app.router.routes.insert(1, _Mount("/assets", app=StaticFiles(directory=str(MASAR_UI / "assets"))))
+for _section in ("admin", "shipper", "carrier", "login", "register"):
+    app.router.routes.insert(1, _Mount("/" + _section, app=StaticFiles(directory=str(MASAR_UI / _section), html=True)))
+app.router.routes.insert(0, _Route("/", _masar_home, methods=["GET"]))
+
