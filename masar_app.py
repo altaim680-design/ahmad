@@ -1,11 +1,11 @@
 """Masar International Transport - functional marketplace preview.
-For production: configure persistent PostgreSQL, mail verification, licensed payment provider,
+For production: configure persistent PostgreSQL, employee-sent WhatsApp verification, licensed payment provider,
 fraud controls, legal terms, monitoring and independent security review.
 """
 import os, re, hmac, secrets, hashlib, html, json, base64, threading, urllib.request, urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 from contextlib import contextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -31,10 +31,6 @@ if not 0 <= TRADER_BPS <= 3000 or not 0 <= CARRIER_BPS <= 3000: raise RuntimeErr
 PAYMENT_RECEIVER = os.environ.get("SHAMCASH_RECEIVER", "").strip()
 PAYMENTS_ENABLED = os.environ.get("PAYMENTS_ENABLED", "0") == "1" and bool(PAYMENT_RECEIVER)
 SETUP_TOKEN = os.environ.get("ADMIN_SETUP_TOKEN", "")
-TWILIO_ACCOUNT_SID = os.environ.get("TWILIO_ACCOUNT_SID","").strip()
-TWILIO_AUTH_TOKEN = os.environ.get("TWILIO_AUTH_TOKEN","").strip()
-TWILIO_VERIFY_SERVICE_SID = os.environ.get("TWILIO_VERIFY_SERVICE_SID","").strip()
-WHATSAPP_OTP_ENABLED = bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_VERIFY_SERVICE_SID)
 SECRET_KEY = os.environ.get("SECRET_KEY", secrets.token_urlsafe(48))
 engine = create_engine(DATABASE_URL, pool_pre_ping=True, connect_args={"check_same_thread":False} if DB_IS_PREVIEW else {})
 Session = sessionmaker(engine, expire_on_commit=False)
@@ -50,6 +46,21 @@ class User(Base):
     role=Column(String(20),nullable=False)
     company=Column(String(120),default="")
     created=Column(String(40),default=utc)
+class RegistrationRequest(Base):
+    __tablename__="registration_requests"
+    id=Column(Integer,primary_key=True)
+    name=Column(String(90),nullable=False)
+    phone=Column(String(30),nullable=False,index=True)
+    company=Column(String(120),default="")
+    role=Column(String(20),nullable=False)
+    password_hash=Column(String(400),nullable=False)
+    code=Column(String(6),nullable=False)
+    status=Column(String(20),nullable=False,default="pending")
+    attempts=Column(Integer,nullable=False,default=0)
+    created=Column(String(40),default=utc)
+    expires=Column(String(40),nullable=False)
+    sent_by=Column(Integer,ForeignKey("users.id"),nullable=True)
+    sent_at=Column(String(40),nullable=True)
 class Listing(Base):
     __tablename__="listings"
     id=Column(Integer,primary_key=True)
@@ -130,8 +141,8 @@ try:
 except Exception as exc:
     print("Masar phone schema migration warning:",repr(exc))
 
-SYNC_MODELS=(User,Listing,Offer,Booking,PaymentClaim,Audit,Photo)
-DELETE_MODELS=(PaymentClaim,Booking,Offer,Photo,Audit,Listing,User)
+SYNC_MODELS=(User,Listing,Offer,Booking,PaymentClaim,Audit,Photo,RegistrationRequest)
+DELETE_MODELS=(RegistrationRequest,PaymentClaim,Booking,Offer,Photo,Audit,Listing,User)
 _SYNC_LOCK=threading.RLock()
 
 def _remote_headers(extra=None):
@@ -288,33 +299,6 @@ def normalize_phone(v):
         return None
     return raw
 
-def twilio_request(path,params):
-    if not WHATSAPP_OTP_ENABLED:
-        raise RuntimeError("whatsapp_otp_not_configured")
-    data=urlencode(params).encode("utf-8")
-    token=base64.b64encode((TWILIO_ACCOUNT_SID+":"+TWILIO_AUTH_TOKEN).encode()).decode()
-    req=urllib.request.Request(
-        "https://verify.twilio.com/v2/Services/"+quote(TWILIO_VERIFY_SERVICE_SID,safe="")+"/"+path,
-        data=data,
-        headers={"Authorization":"Basic "+token,"Content-Type":"application/x-www-form-urlencoded","Accept":"application/json"},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req,timeout=20) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body=exc.read().decode("utf-8","replace")[:500]
-        print("Twilio Verify error:",exc.code,body)
-        raise
-
-def send_whatsapp_otp(phone):
-    result=twilio_request("Verifications",{"To":phone,"Channel":"whatsapp"})
-    return str(result.get("status","")) in ("pending","approved")
-
-def check_whatsapp_otp(phone,code):
-    result=twilio_request("VerificationCheck",{"To":phone,"Code":str(code)})
-    return str(result.get("status",""))=="approved"
-
 def password_hash(v):
     salt=secrets.token_bytes(16)
     return salt.hex()+":"+hashlib.pbkdf2_hmac("sha256",v.encode(),salt,390000).hex()
@@ -350,7 +334,7 @@ def page(req,title,body,status=200):
     with session() as db:
         u=current(req,db)
         user={"id":u.id,"name":u.name,"role":u.role} if u else None
-    markup=template(LAYOUT,site=SITE,title=title,body=body,user=user,csrf=csrf(req),preview=DB_IS_PREVIEW,receiver=PAYMENT_RECEIVER,enabled=PAYMENTS_ENABLED,whatsapp_otp=WHATSAPP_OTP_ENABLED)
+    markup=template(LAYOUT,site=SITE,title=title,body=body,user=user,csrf=csrf(req),preview=DB_IS_PREVIEW,receiver=PAYMENT_RECEIVER,enabled=PAYMENTS_ENABLED)
     return HTMLResponse(markup,status_code=status,headers={"Cache-Control":"no-store"})
 STYLE="""
 :root{--ink:#142c3a;--teal:#087d71;--pale:#e9f8f4;--muted:#637783;--edge:#dce9eb}
@@ -390,15 +374,13 @@ def index(req:Request,q:str=""):
     return page(req,"الرئيسية",body)
 @app.get("/register",response_class=HTMLResponse)
 def reg_page(req:Request):
-    configured=WHATSAPP_OTP_ENABLED
-    body=template("""<section class="panel form"><h2>إنشاء حساب برقم الهاتف</h2><p class="muted">أدخل رقم واتساب بصيغة دولية، مثال: +9639XXXXXXXX أو +905XXXXXXXXX. سنرسل رمز تحقق إلى واتساب قبل إنشاء الحساب.</p>{% if not configured %}<div class="notice" style="border-radius:10px;margin:12px 0">إرسال واتساب غير مفعّل بعد على الخادم. يلزم ربط حساب WhatsApp Business عبر Twilio Verify.</div>{% endif %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>الاسم</label><input class="input" name="name" required maxlength="90"><label>رقم واتساب</label><input class="input" name="phone" inputmode="tel" autocomplete="tel" placeholder="+9639XXXXXXXX" required maxlength="20"><label>اسم الشركة (اختياري)</label><input class="input" name="company" maxlength="120"><label>نوع الحساب</label><select name="role" class="input"><option value="trader">تاجر / صاحب حمولة</option><option value="carrier">سائق / شركة نقل</option></select><label>كلمة المرور (12 حرفاً على الأقل)</label><input class="input" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button class="btn" {% if not configured %}disabled style="opacity:.55;cursor:not-allowed"{% endif %}>إرسال رمز التحقق على واتساب</button></form></section>""",csrf=csrf(req),configured=configured)
+    body=template("""<section class="panel form"><h2>إنشاء حساب برقم الهاتف</h2><p class="muted">أدخل رقم واتساب بصيغة دولية. سيراجع الموظف الطلب ويرسل لك رمز التحقق يدويًا عبر واتساب.</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>الاسم</label><input class="input" name="name" required maxlength="90"><label>رقم واتساب</label><input class="input" name="phone" inputmode="tel" autocomplete="tel" placeholder="+9639XXXXXXXX" required maxlength="20"><label>اسم الشركة (اختياري)</label><input class="input" name="company" maxlength="120"><label>نوع الحساب</label><select name="role" class="input"><option value="trader">تاجر / صاحب حمولة</option><option value="carrier">سائق / شركة نقل</option></select><label>كلمة المرور (12 حرفاً على الأقل)</label><input class="input" name="password" type="password" autocomplete="new-password" required minlength="12" maxlength="200"><button class="btn">إرسال طلب التحقق</button></form></section>""",csrf=csrf(req))
     return page(req,"تسجيل",body)
 
 @app.post("/register")
 async def register(req:Request):
     form=await req.form()
     if bad:=require_form(req,form):return bad
-    if not WHATSAPP_OTP_ENABLED:return error(req,"إرسال رمز واتساب غير مفعّل بعد على الخادم.",503)
     name=str(form.get("name","")).strip()[:90]
     phone=normalize_phone(form.get("phone"))
     role=str(form.get("role",""))
@@ -409,50 +391,67 @@ async def register(req:Request):
     with session() as db:
         if db.scalar(select(User).where(User.phone==phone)):
             return error(req,"رقم الهاتف مسجل مسبقاً.")
-    try:
-        if not send_whatsapp_otp(phone):
-            return error(req,"تعذر إرسال رمز التحقق على واتساب. حاول مرة أخرى.",502)
-    except Exception:
-        return error(req,"تعذر الاتصال بخدمة واتساب لإرسال رمز التحقق.",502)
-    req.session["pending_registration"]={
-        "name":name,
-        "phone":phone,
-        "company":company,
-        "role":role,
-        "password_hash":password_hash(pwd),
-        "issued_at":utc(),
-    }
+        previous=db.scalar(select(RegistrationRequest).where(RegistrationRequest.phone==phone).order_by(RegistrationRequest.id.desc()).limit(1))
+        if previous and previous.created:
+            try: seconds=(datetime.now(timezone.utc)-datetime.fromisoformat(previous.created)).total_seconds()
+            except ValueError: seconds=60
+            if seconds<60:return error(req,"انتظر دقيقة قبل طلب رمز جديد.",429)
+        db.query(RegistrationRequest).filter(RegistrationRequest.phone==phone).delete(synchronize_session=False)
+        code=f"{secrets.randbelow(1_000_000):06d}"
+        pending=RegistrationRequest(name=name,phone=phone,company=company,role=role,password_hash=password_hash(pwd),code=code,status="pending",expires=(datetime.now(timezone.utc)+timedelta(minutes=10)).isoformat(timespec="seconds"))
+        db.add(pending);db.flush();request_id=pending.id
+    req.session["pending_registration_id"]=request_id
     return go("/register/verify")
 
 @app.get("/register/verify",response_class=HTMLResponse)
 def register_verify_page(req:Request):
-    pending=req.session.get("pending_registration")
-    if not isinstance(pending,dict) or not pending.get("phone"):return go("/register")
-    body=template("""<section class="panel form"><h2>تأكيد رقم واتساب</h2><p>أرسلنا رمز تحقق إلى <b>{{phone}}</b>.</p><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>رمز التحقق</label><input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" minlength="4" maxlength="10" required autofocus><div class="actions"><button class="btn">تأكيد وإنشاء الحساب</button><a class="btn soft" href="/register">تغيير الرقم</a></div></form></section>""",phone=pending["phone"],csrf=csrf(req))
+    request_id=req.session.get("pending_registration_id")
+    with session() as db:
+        pending=db.get(RegistrationRequest,request_id) if isinstance(request_id,int) else None
+        if not pending:return go("/register")
+        if pending.status not in ("pending","sent") or pending.expires<=utc():
+            return error(req,"انتهت صلاحية طلب التحقق. أعد التسجيل للحصول على رمز جديد.",410)
+        phone=pending.phone
+        sent=pending.status=="sent"
+    body=template("""<section class="panel form"><h2>تأكيد رقم واتساب</h2><p>رقمك: <b dir="ltr">{{phone}}</b></p>{% if sent %}<p class="notice" style="border-radius:10px;padding:10px">تم إرسال رمز التحقق إليك عبر واتساب. أدخله لإكمال التسجيل.</p>{% else %}<p class="notice" style="border-radius:10px;padding:10px">طلبك بانتظار الموظف لإرسال رمز التحقق على واتساب.</p>{% endif %}<form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>رمز التحقق</label><input class="input" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6" required autofocus><div class="actions"><button class="btn">تأكيد وإنشاء الحساب</button><a class="btn soft" href="/register">تغيير الرقم</a></div></form></section>""",phone=phone,sent=sent,csrf=csrf(req))
     return page(req,"تأكيد واتساب",body)
 
 @app.post("/register/verify")
 async def register_verify(req:Request):
     form=await req.form()
     if bad:=require_form(req,form):return bad
-    pending=req.session.get("pending_registration")
-    if not isinstance(pending,dict):return go("/register")
-    phone=normalize_phone(pending.get("phone"))
+    request_id=req.session.get("pending_registration_id")
     code=str(form.get("code","")).strip()
-    if not phone or not re.fullmatch(r"[0-9]{4,10}",code):return error(req,"رمز التحقق غير صالح.")
-    try:
-        approved=check_whatsapp_otp(phone,code)
-    except Exception:
-        return error(req,"تعذر التحقق من الرمز عبر واتساب. حاول مرة أخرى.",502)
-    if not approved:return error(req,"رمز التحقق غير صحيح أو انتهت صلاحيته.",401)
-    email=re.sub(r"[^0-9]","",phone)+"@phone.masar.invalid"
+    if not isinstance(request_id,int) or not re.fullmatch(r"[0-9]{6}",code):
+        return error(req,"رمز التحقق غير صالح.")
     try:
         with session() as db:
-            if db.scalar(select(User).where(User.phone==phone)):return error(req,"رقم الهاتف مسجل مسبقاً.")
-            u=User(name=str(pending.get("name",""))[:90],email=email,phone=phone,hash=str(pending.get("password_hash","")),role=str(pending.get("role","")),company=str(pending.get("company",""))[:120])
-            db.add(u);db.flush();uid=u.id;log(db,uid,"user",uid,"phone_verified_registration")
-    except IntegrityError:return error(req,"تعذر إنشاء الحساب لأن الرقم مستخدم مسبقاً.")
-    req.session.clear();req.session["uid"]=uid;return go("/dashboard")
+            pending=db.get(RegistrationRequest,request_id)
+            if not pending:return go("/register")
+            if pending.status!="sent":return error(req,"طلبك لم يُرسل بعد. انتظر الموظف لإرسال الرمز.",409)
+            if pending.expires<=utc():
+                pending.status="expired";pending.code=""
+                return error(req,"انتهت صلاحية الرمز. أعد التسجيل للحصول على رمز جديد.",410)
+            if pending.attempts>=5:
+                return error(req,"تم إيقاف هذا الرمز بعد محاولات غير صحيحة كثيرة.",429)
+            if not hmac.compare_digest(code,pending.code):
+                pending.attempts+=1
+                if pending.attempts>=5:
+                    pending.status="expired";pending.code=""
+                return error(req,"رمز التحقق غير صحيح.",200)
+            phone=pending.phone
+            if db.scalar(select(User).where(User.phone==phone)):
+                return error(req,"رقم الهاتف مسجل مسبقاً.")
+            email=re.sub(r"[^0-9]","",phone)+"@phone.masar.invalid"
+            user=User(name=pending.name,email=email,phone=phone,hash=pending.password_hash,role=pending.role,company=pending.company)
+            db.add(user);db.flush();uid=user.id
+            pending.status="verified";pending.code="";pending.password_hash=""
+            log(db,uid,"user",uid,"phone_verified_registration")
+    except IntegrityError:
+        return error(req,"تعذر إنشاء الحساب لأن الرقم مستخدم مسبقاً.")
+    req.session.clear();req.session["uid"]=uid
+    return go("/dashboard")
+
 @app.get("/login",response_class=HTMLResponse)
 def login_page(req:Request):
     return page(req,"دخول",template("""<section class="panel form"><h2>تسجيل الدخول</h2><form method="post"><input type="hidden" name="csrf" value="{{csrf}}"><label>رقم الهاتف</label><input class="input" name="phone" inputmode="tel" autocomplete="tel" placeholder="+9639XXXXXXXX" required><label>كلمة المرور</label><input class="input" name="password" type="password" autocomplete="current-password" required><div class="actions"><button class="btn">دخول</button><a class="btn soft" href="/register">حساب جديد</a></div></form></section>""",csrf=csrf(req)))
@@ -638,15 +637,37 @@ def admin_page(req:Request):
         u=current(req,db)
         if not u:return login_redirect()
         if u.role!="admin":return error(req,"غير مصرح.",403)
+        now=utc()
+        pending_rows=db.scalars(select(RegistrationRequest).where(RegistrationRequest.status.in_(("pending","sent")),RegistrationRequest.expires>now).order_by(RegistrationRequest.id.desc()).limit(100)).all()
+        registrations=[]
+        for r in pending_rows:
+            phone_digits=re.sub(r"[^0-9]","",r.phone)
+            msg=quote(f"رمز التحقق في منصة مسار هو: {r.code}. صالح لمدة 10 دقائق.")
+            registrations.append({"id":r.id,"name":r.name,"phone":r.phone,"role":"تاجر / صاحب حمولة" if r.role=="trader" else "سائق / شركة نقل","company":r.company,"code":r.code,"status":r.status,"wa_url":f"https://wa.me/{phone_digits}?text={msg}"})
         bs=db.scalars(select(Booking).order_by(Booking.id.desc()).limit(80)).all()
         cs=db.scalars(select(PaymentClaim).where(PaymentClaim.status=="pending").order_by(PaymentClaim.id.desc()).limit(50)).all()
         stats={"bookings":db.scalar(select(func.count()).select_from(Booking)) or 0,"completed":db.scalar(select(func.count()).select_from(Booking).where(Booking.status=="completed")) or 0,"trader_fees":sum(b.trader_fee_cents for b in bs if b.status=="completed"),"carrier_fees":sum(b.carrier_fee_cents for b in bs if b.status=="completed")}
         bookings=[{"id":b.id,"status":b.status,"pay":b.payment_status,"freight":cents(b.freight_cents),"fee":cents(b.trader_fee_cents+b.carrier_fee_cents)} for b in bs]
         claims=[{"id":c.id,"bid":c.booking_id,"ref":c.transfer_ref,"amount":cents(c.amount_cents)} for c in cs]
-    body=template("""<section class="panel"><h1>لوحة إدارة مسار للنقل الدولي</h1><p class="muted">إدارة رسوم الطرفين والحجوزات وطلبات مراجعة الدفع. لا تتعامل مع المرجع المدخل باعتباره إيصالاً معتمداً.</p><div class="cards"><div class="card"><h3>عدد الحجوزات</h3><span class="price">{{stats.bookings}}</span></div><div class="card"><h3>الحجوزات المكتملة</h3><span class="price">{{stats.completed}}</span></div><div class="card"><h3>عمولات مرتبطة بحجوزات مكتملة</h3><span class="price">{{(stats.trader_fees+stats.carrier_fees)|amt}} USD</span><p class="muted">قيمة محاسبية وليست رصيداً بنكياً مثبتاً.</p></div></div></section>
+    body=template("""<section class="panel"><h1>لوحة إدارة مسار للنقل الدولي</h1><p class="muted">إدارة طلبات التحقق والحجوزات ومراجعة الدفع.</p><div class="cards"><div class="card"><h3>عدد الحجوزات</h3><span class="price">{{stats.bookings}}</span></div><div class="card"><h3>الحجوزات المكتملة</h3><span class="price">{{stats.completed}}</span></div><div class="card"><h3>عمولات مرتبطة بحجوزات مكتملة</h3><span class="price">{{(stats.trader_fees+stats.carrier_fees)|amt}} USD</span><p class="muted">قيمة محاسبية وليست رصيداً بنكياً مثبتاً.</p></div></div></section>
+<section class="panel"><h2>طلبات تحقق واتساب</h2><p class="muted">افتح واتساب، أرسل الرسالة الجاهزة للعميل، ثم سجّل الإرسال. الرمز صالح لعشر دقائق.</p>{% for r in registrations %}<div class="line"><b>{{r.name}}</b> — {{r.role}}{% if r.company %} — {{r.company}}{% endif %}<br><span dir="ltr">{{r.phone}}</span> — الرمز: <b dir="ltr" style="font-size:20px">{{r.code}}</b><div class="actions"><a class="btn" href="{{r.wa_url}}" target="_blank" rel="noopener">فتح واتساب وإرسال الرمز</a>{% if r.status=="pending" %}<form method="post" action="/admin/registration/{{r.id}}/sent"><input type="hidden" name="csrf" value="{{csrf}}"><button class="btn soft">تم الإرسال</button></form>{% else %}<span class="tag">تم الإرسال</span><a class="btn soft" href="{{r.wa_url}}" target="_blank" rel="noopener">إعادة إرسال</a>{% endif %}</div></div>{% else %}<p class="muted">لا توجد طلبات تحقق معلقة.</p>{% endfor %}</section>
 <section class="panel"><h2>طلبات التحقق من التحويل</h2>{% if not enabled %}<p class="muted">التحصيل معطل حتى تعيين حساب الاستلام وتفعيل خيار الدفع في إعدادات الخادم.</p>{% endif %}{% for c in claims %}<div class="line"><b>الطلب #{{c.id}} للحجز #{{c.bid}}</b> — {{c.amount}} USD<br>المرجع المرسل: {{c.ref}}<p class="muted">تحقق من التحويل في حسابك الرسمي بشكل مستقل قبل الموافقة.</p><div class="actions"><form method="post" action="/admin/payment/{{c.id}}/verify"><input type="hidden" name="csrf" value="{{csrf}}"><button class="btn">تأكيد بعد التحقق المستقل</button></form><form method="post" action="/admin/payment/{{c.id}}/reject"><input type="hidden" name="csrf" value="{{csrf}}"><button class="btn danger">رفض</button></form></div></div>{% else %}<p class="muted">لا توجد طلبات معلقة.</p>{% endfor %}</section>
-<section class="panel"><h2>الحجوزات الأخيرة</h2><div class="tablewrap"><table><tr><th>رقم</th><th>حالة الرحلة</th><th>حالة الدفع</th><th>أجرة النقل</th><th>عمولة الطرفين</th><th>التفاصيل</th></tr>{% for b in bookings %}<tr><td>#{{b.id}}</td><td>{{b.status}}</td><td>{{b.pay}}</td><td>{{b.freight}} USD</td><td>{{b.fee}} USD</td><td><a href="/booking/{{b.id}}">عرض</a></td></tr>{% endfor %}</table></div></section>""",stats=stats,bookings=bookings,claims=claims,csrf=csrf(req),enabled=PAYMENTS_ENABLED)
+<section class="panel"><h2>الحجوزات الأخيرة</h2><div class="tablewrap"><table><tr><th>رقم</th><th>حالة الرحلة</th><th>حالة الدفع</th><th>أجرة النقل</th><th>عمولة الطرفين</th><th>التفاصيل</th></tr>{% for b in bookings %}<tr><td>#{{b.id}}</td><td>{{b.status}}</td><td>{{b.pay}}</td><td>{{b.freight}} USD</td><td>{{b.fee}} USD</td><td><a href="/booking/{{b.id}}">عرض</a></td></tr>{% endfor %}</table></div></section>""",stats=stats,bookings=bookings,claims=claims,registrations=registrations,csrf=csrf(req),enabled=PAYMENTS_ENABLED)
     return page(req,"لوحة الإدارة",body)
+@app.post("/admin/registration/{ident}/sent")
+async def registration_sent(req:Request,ident:int):
+    form=await req.form()
+    if bad:=require_form(req,form):return bad
+    with session() as db:
+        user=current(req,db)
+        if not user:return login_redirect()
+        if user.role!="admin":return error(req,"غير مصرح.",403)
+        pending=db.get(RegistrationRequest,ident)
+        if not pending or pending.status!="pending":return error(req,"طلب التحقق غير متاح.",404)
+        if pending.expires<=utc():pending.status="expired";pending.code="";return error(req,"انتهت صلاحية الرمز.",410)
+        pending.status="sent";pending.sent_by=user.id;pending.sent_at=utc()
+        log(db,user.id,"registration_request",pending.id,"verification_code_sent_manually")
+    return go("/admin")
 @app.post("/admin/payment/{ident}/{decision}")
 async def review(req:Request,ident:int,decision:str):
     f=await req.form()
