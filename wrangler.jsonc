@@ -1,1 +1,1 @@
-{"name":"masar-independent-api","main":"masar_worker.mjs","compatibility_date":"2026-05-15","workers_dev":true}
+{"name":"masar-independent-api","main":"masar_worker.mjs","compatibility_date":"2026-05-15","workers_dev":true,"preview_urls":false,"keep_vars":true,"d1_databases":[{"binding":"DB","database_name":"masar-live","database_id":"558c1608-73a1-499c-899a-8765497c23c7"}]}
