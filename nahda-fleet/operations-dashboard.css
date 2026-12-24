@@ -1,0 +1,34 @@
+@media screen{
+#overviewPanel.ops-dashboard{padding:0;border:0;background:transparent!important;box-shadow:none}
+.ops-intro{display:flex;justify-content:space-between;align-items:end;gap:14px;margin:0 0 16px}
+.ops-kicker{font-size:10px;letter-spacing:1.5px;font-weight:700;color:var(--v2-muted)}
+.ops-intro h2{font-size:25px;color:var(--v2-ink);margin:3px 0}.ops-intro p,.ops-card-head p{color:var(--v2-muted);font-size:12px}
+.ops-updated{font-size:11px;color:var(--v2-muted);white-space:nowrap}
+.ops-stage-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:16px}
+.ops-stage{padding:14px 17px;border:1px solid var(--v2-border);background:var(--v2-surface);border-radius:12px;border-inline-start:4px solid #4774d7}
+.ops-stage.cyan{border-inline-start-color:#158fa9}.ops-stage.amber{border-inline-start-color:#cd8a24}.ops-stage.green{border-inline-start-color:#16996d}
+.ops-stage span{font-size:12px;color:var(--v2-muted);display:block}.ops-stage strong{display:block;color:var(--v2-ink);font-size:28px;line-height:1.3;font-variant-numeric:tabular-nums;margin-top:5px}
+.ops-main-grid{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(250px,1fr);gap:15px;margin-bottom:16px}
+.ops-card{min-width:0;background:var(--v2-surface);border:1px solid var(--v2-border);border-radius:16px;padding:17px;box-shadow:var(--v2-shadow)}
+.ops-card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:15px}
+.ops-card-head h3{font-size:19px;color:var(--v2-ink);margin:0 0 4px}
+.ops-card-head .secondary{font-size:11px;min-height:35px;white-space:nowrap}
+#opsMap{height:350px;border-radius:12px;z-index:0;background:#dce5eb;border:1px solid var(--v2-border)}
+#opsMap .leaflet-popup-content{color:#183348;min-width:140px}#opsMap .leaflet-popup-content p{margin:5px 0}
+.ops-map-legend{display:flex;flex-wrap:wrap;gap:7px 15px;align-items:center;color:var(--v2-muted);font-size:11px;margin-top:12px}
+.ops-map-legend>span{display:flex;align-items:center;gap:6px}.ops-map-legend>span:last-child{margin-inline-start:auto}
+.ops-dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}.ops-dot.current{background:#168765}.ops-dot.overdue{background:#c28428}
+.ops-alert-count{font-size:25px;color:#ad751c;min-width:40px;text-align:center}
+.ops-alert-list{display:grid;gap:8px;min-height:90px}
+.ops-alert-row{display:flex;width:100%;text-align:start;align-items:center;gap:9px;background:var(--v2-bg);border:1px solid var(--v2-border);padding:10px!important;color:var(--v2-ink);min-height:49px}
+.ops-alert-row:hover{background:var(--v2-soft)}.ops-alert-row div{flex:1;min-width:0}.ops-alert-row strong,.ops-alert-row small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ops-alert-row small{color:var(--v2-muted);font-size:10px;font-weight:400}
+.ops-age{font-size:10px;color:var(--v2-muted);max-width:80px}.ops-more{display:block;margin-top:12px;color:var(--v2-accent);font-weight:700;font-size:12px}
+.ops-empty{padding:22px;text-align:center;color:var(--v2-muted);font-size:13px}
+.ops-table-wrap{overflow:auto;border:1px solid var(--v2-border);border-radius:11px}
+.ops-table-wrap table{margin:0;min-width:690px}.ops-table-wrap th{background:var(--v2-soft);color:var(--v2-ink);font-size:12px}.ops-table-wrap td{padding:12px;font-size:12px;color:var(--v2-ink);border-color:var(--v2-border)}
+.ops-table-wrap tbody tr:nth-child(even){background:var(--v2-bg)}
+.ops-table-wrap button{font-size:11px;min-height:32px;padding:6px 9px}.ops-table-status{background:var(--v2-soft);color:var(--v2-accent);border-radius:6px;padding:5px 8px;white-space:nowrap}
+@media(max-width:1200px){.ops-main-grid{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:750px){.ops-stage-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.ops-stage{padding:11px 13px}.ops-intro{align-items:start}.ops-intro h2{font-size:20px}.ops-updated{white-space:normal;max-width:100px;text-align:end}.ops-card{padding:12px}#opsMap{height:300px}.ops-card-head h3{font-size:17px}.ops-main-grid{gap:10px}.ops-stage strong{font-size:25px}}
+}
+@media print{#overviewPanel{display:none!important}}
